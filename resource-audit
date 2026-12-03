@@ -73,13 +73,13 @@ load_avg() { cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime | sed -n 's/.*l
 collect_logs() {
   if command -v journalctl >/dev/null 2>&1; then
     journalctl -k --since "$DAYS days ago" 2>/dev/null \
-      | grep -iE 'oom|out of memory|killed process|hung_task|blocked for more than|softlockup|watchdog|lockup' \
-      | grep -iv 'watchdog: enabled\|permanently consumes' || true
+      | grep -iE 'oom|out of memory|killed process|hung_task|blocked for more than|softlockup|hardlockup|watchdog|lockup|kernel panic|panic:|panic -|oops|bug:|unable to handle|segfault|core dumped|gpu hang|gpu reset|i915|amdgpu|nvidia.*xid|display.*reset' \
+      | grep -iv 'watchdog: enabled\|permanently consumes\|Registered.*planes with drm panic' || true
   fi
-  [[ -r /var/log/kern.log ]] && { grep -iE 'oom|out of memory|killed process|hung_task|blocked for more than|softlockup|watchdog|lockup' /var/log/kern.log 2>/dev/null | grep -iv 'watchdog: enabled\|permanently consumes' || true; }
+  [[ -r /var/log/kern.log ]] && { grep -iE 'oom|out of memory|killed process|hung_task|blocked for more than|softlockup|hardlockup|watchdog|lockup|kernel panic|panic:|panic -|oops|bug:|unable to handle|segfault|core dumped|gpu hang|gpu reset|i915|amdgpu|nvidia.*xid|display.*reset' /var/log/kern.log 2>/dev/null | grep -iv 'watchdog: enabled\|permanently consumes' || true; }
   if [[ -r /var/log/syslog ]]; then
-    grep -iE 'kernel:.*(oom|out of memory|killed process|hung_task|blocked for more than|softlockup|watchdog|lockup)' /var/log/syslog 2>/dev/null \
-      | grep -iv 'watchdog: enabled\|permanently consumes' || true
+    grep -iE 'kernel:.*(oom|out of memory|killed process|hung_task|blocked for more than|softlockup|hardlockup|watchdog|lockup|kernel panic|panic:|panic -|oops|bug:|unable to handle|segfault|core dumped|gpu hang|gpu reset|i915|amdgpu|nvidia.*xid|display.*reset)' /var/log/syslog 2>/dev/null \
+      | grep -iv 'watchdog: enabled\|permanently consumes\|Registered.*planes with drm panic' || true
   fi
 }
 
@@ -208,6 +208,64 @@ PY
   top_cpu_procs | head -5 | sed 's/^/  /'
 }
 
+# ---------- kernel panics / sudden failures / frozen UI ----------
+audit_panics() {
+  hr "Kernel panics / sudden failures / frozen UI (last $DAYS days, cross-boot)"
+  if command -v journalctl >/dev/null 2>&1; then
+    echo "Recent boots:"
+    journalctl --list-boots 2>/dev/null | tail -n 8 || echo "(no boot list)"
+    echo
+    echo "Critical lines per recent boot:"
+    for b in $(journalctl --list-boots 2>/dev/null | awk '{print $1}' | tail -n 5); do
+      local lines
+      lines=$(journalctl -b "$b" -k 2>/dev/null \
+        | grep -iE 'kernel panic|panic:|panic -|oops|bug:|unable to handle|softlockup|hardlockup|hung_task|blocked for more than|segfault|core dumped|gpu hang|gpu reset|i915.*error|amdgpu.*error|nvidia.*xid|display.*reset|watchdog.*fired' \
+        | grep -iv 'watchdog: enabled\|permanently consumes\|Registered.*planes with drm panic' | head -n 12) || true
+      if [[ -n "$lines" ]]; then
+        echo "  boot $b:"
+        printf '%s\n' "$lines" | sed 's/^/    /'
+      fi
+    done
+    echo
+  fi
+  if [[ -d /sys/fs/pstore ]]; then
+    if ls /sys/fs/pstore >/dev/null 2>&1; then
+      echo "Persistent crash store (pstore) contents:"
+      ls -la /sys/fs/pstore 2>/dev/null | sed 's/^/  /'
+      for f in /sys/fs/pstore/*; do
+        [[ -r "$f" ]] || continue
+        echo "  --- $f ---"
+        head -n 25 "$f" 2>/dev/null | sed 's/^/    /'
+      done
+    else
+      echo "pstore present but not readable (try sudo)."
+    fi
+    echo
+  else
+    echo "pstore not available (no persistent crash store)."
+  fi
+  if [[ -d /var/crash ]] && ls /var/crash >/dev/null 2>&1; then
+    echo "Crash dumps (/var/crash):"
+    ls -la /var/crash 2>/dev/null | sed 's/^/  /' || true
+    echo
+  fi
+  echo "Uninterruptible (D-state) processes right now (frozen I/O):"
+  local dcount
+  dcount=$(ps -eo stat= 2>/dev/null | grep -c '^D' || echo 0)
+  echo "  count: $dcount"
+  ps -eo stat,pid,pcpu,pmem,rss,comm 2>/dev/null | awk '$1 ~ /^D/ {printf "  pid=%-7s cpu=%5.1f%% rss=%6.0fMB %s\n", $2, $3, $5/1024, $6}' | head -n 12
+  echo
+  echo "iowait (CPU idle waiting on I/O):"
+  awk '/^cpu / {u=$2+$3+$4; i=$5; t=u+i+$6+$7+$8; if(t>0) printf "  iowait=%.1f%%\n", i*100/t}' /proc/stat 2>/dev/null || echo "  (unavailable)"
+  echo
+  echo "Segfault/coredump entries (current boot):"
+  if command -v coredumpctl >/dev/null 2>&1; then
+    coredumpctl list 2>/dev/null | tail -n 8 | sed 's/^/  /' || echo "  (none or unavailable)"
+  else
+    echo "  coredumpctl not installed."
+  fi
+}
+
 # ---------- LLM helpers ----------
 llm_available() { curl -s --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; }
 
@@ -298,6 +356,7 @@ fi
   audit_oom
   audit_culprits
   audit_other
+  audit_panics
   CULPRITS=$(python3 - "$LOGS_FILE" 2>/dev/null <<'PY'
 import sys,re
 from collections import defaultdict
