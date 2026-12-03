@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+# pop-os-system resource-audit: audit Pop_OS/Linux resource usage, reconstruct
+# recent unresponsiveness events (OOM killer, hung tasks), and emit prevention
+# guidance. Read-only: never kills or restarts anything.
+#
+# Usage:
+#   resource-audit                      one-shot audit + report
+#   resource-audit --watch [SECS]       continuous monitoring (default 10s)
+#   resource-audit --debrief            focus on the most recent OOM event
+#   resource-audit --days N             scan window (default 7)
+#   resource-audit --report-dir DIR     where to write the markdown report
+#   resource-audit --llm               optional LLM debrief via local Ollama
+#
+set -euo pipefail
+
+SCRIPT_NAME="pop-os-system/resource-audit"
+DAYS=7
+WATCH_INTERVAL=10
+WATCH_MODE=0
+DEBRIEF_ONLY=0
+USE_LLM="${RESOURCE_AUDIT_LLM:-0}"
+LLM_MODEL="${RESOURCE_AUDIT_MODEL:-llama3.2:3b}"
+REPORT_DIR="${HOME}/.local/share/pop-os-system/reports"
+SUMMARY=""
+LOGS_FILE=""
+
+cleanup() { if [[ -n "$LOGS_FILE" && -f "$LOGS_FILE" ]]; then rm -f "$LOGS_FILE"; fi; }
+trap cleanup EXIT
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --watch) WATCH_MODE=1; if [[ ${2:-} =~ ^[0-9]+$ ]]; then WATCH_INTERVAL="$2"; shift; fi ;;
+    --debrief) DEBRIEF_ONLY=1 ;;
+    --days) DAYS="$2"; shift ;;
+    --report-dir) REPORT_DIR="$2"; shift ;;
+    --llm) USE_LLM=1 ;;
+    --no-llm) USE_LLM=0 ;;
+    --model) LLM_MODEL="$2"; shift ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+mkdir -p "$REPORT_DIR"
+TS=$(date +%Y%m%d-%H%M%S)
+REPORT="$REPORT_DIR/audit-$TS.md"
+
+ncpu=$(nproc 2>/dev/null || echo 4)
+total_mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+total_mem_gb=$(awk -v k="$total_mem_kb" 'BEGIN{printf "%.1f", k/1048576}')
+mem_avail_kb() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0; }
+mem_free_pct() {
+  local avail; avail=$(mem_avail_kb)
+  awk -v a="$avail" -v t="$total_mem_kb" 'BEGIN{ if(t>0) printf "%.1f", a*100/t; else print "0" }'
+}
+
+top_mem_procs() {
+  ps -eo rss=,pid=,pcpu=,comm= 2>/dev/null \
+    | sort -rn | awk 'NR<=12 {printf "%-36s pid=%-7s rss=%6.0fMB cpu=%5.1f%%\n", $4, $2, $1/1024, $3}'
+}
+
+top_cpu_procs() {
+  ps -eo pcpu=,pid=,rss=,comm= 2>/dev/null \
+    | sort -rn | awk 'NR<=12 {printf "%-36s pid=%-7s cpu=%5.1f%% rss=%6.0fMB\n", $4, $2, $1, $3/1024}'
+}
+
+swap_usage() { free -h 2>/dev/null | awk '/^Swap:/ {print "total="$2" used="$3" free="$4}' || cat /proc/swaps | tr '\n' ' '; }
+
+load_avg() { cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime | sed -n 's/.*load average: //p'; }
+
+# collect filtered kernel log lines relevant to unresponsiveness
+collect_logs() {
+  if command -v journalctl >/dev/null 2>&1; then
+    journalctl -k --since "$DAYS days ago" 2>/dev/null \
+      | grep -iE 'oom|out of memory|killed process|hung_task|blocked for more than|softlockup|watchdog|lockup' \
+      | grep -iv 'watchdog: enabled\|permanently consumes' || true
+  fi
+  [[ -r /var/log/kern.log ]] && { grep -iE 'oom|out of memory|killed process|hung_task|blocked for more than|softlockup|watchdog|lockup' /var/log/kern.log 2>/dev/null | grep -iv 'watchdog: enabled\|permanently consumes' || true; }
+  if [[ -r /var/log/syslog ]]; then
+    grep -iE 'kernel:.*(oom|out of memory|killed process|hung_task|blocked for more than|softlockup|watchdog|lockup)' /var/log/syslog 2>/dev/null \
+      | grep -iv 'watchdog: enabled\|permanently consumes' || true
+  fi
+}
+
+# build filtered log cache once
+LOGS_FILE=$(mktemp)
+collect_logs > "$LOGS_FILE" 2>/dev/null || true
+
+hr() { printf '\n## %s\n\n' "$1"; }
+
+# ---------- snapshot ----------
+snapshot() {
+  hr "Current snapshot ($(date))"
+  {
+    echo "- Host: $(hostname)"
+    echo "- OS: $(lsb_release -ds 2>/dev/null || grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"')"
+    echo "- Kernel: $(uname -r)"
+    echo "- CPUs: $ncpu"
+    echo "- Total RAM: ${total_mem_gb} GB"
+    echo "- Uptime: $(uptime -p 2>/dev/null || uptime)"
+    echo "- Load averages: $(load_avg)"
+    echo "- Swap: $(swap_usage)"
+    echo "- MemAvailable: $(mem_avail_kb) kB ($(mem_free_pct)% of RAM)"
+    local osd; if systemctl is-active --quiet systemd-oomd 2>/dev/null; then osd="active"; else osd="inactive"; fi; echo "- systemd-oomd: ${osd}"
+  }
+  hr "Top 12 by RSS (memory)"
+  top_mem_procs
+  hr "Top 12 by CPU"
+  top_cpu_procs
+  hr "Disk"
+  df -h / 2>/dev/null
+  hr "Thermal (sensors, best-effort)"
+  if command -v sensors >/dev/null 2>&1; then
+    sensors 2>/dev/null | grep -iE 'Tctl|Tdie|Core|temp|°C' | head -n 12 || echo "(no thermal lines)"
+  else
+    echo "lm-sensors not installed; skipping."
+  fi
+  hr "OOM score of top memory processes (best-effort)"
+  for p in $(ps -eo pid= --sort=-rss | head -6); do
+    printf 'pid=%-7s oom_score=%-4s %s\n' "$p" "$(cat /proc/$p/oom_score 2>/dev/null || echo '?')" "$(ps -p "$p" -o comm= 2>/dev/null)"
+  done
+}
+
+# ---------- OOM / unresponsiveness audit ----------
+audit_oom() {
+  hr "Recent unresponsiveness events (OOM killer / hung tasks) in last $DAYS days"
+  if [[ ! -s "$LOGS_FILE" ]]; then
+    echo "No OOM / hung-task / lockup events found in the last $DAYS days."
+    return
+  fi
+  local n; n=$(wc -l < "$LOGS_FILE" | tr -d ' ')
+  echo "Found $n relevant kernel line(s):"
+  echo
+  python3 - "$LOGS_FILE" <<'PY'
+import sys
+p=sys.argv[1]
+lines=open(p).read().splitlines()
+for ln in lines[:60]:
+    print("- " + ln.strip())
+if len(lines)>60:
+    print("- ... (%d more)" % (len(lines)-60))
+PY
+}
+
+# ---------- recurring culprits ----------
+audit_culprits() {
+  hr "Recurring OOM victims across events"
+  if [[ ! -s "$LOGS_FILE" ]]; then
+    echo "No events to aggregate."
+    return
+  fi
+  python3 - "$LOGS_FILE" <<'PY'
+import sys,re
+from collections import defaultdict
+p=sys.argv[1]
+lines=open(p).read().splitlines()
+pat=re.compile(r'Killed process\s+(\d+)\s+\(([^)]+)\)')
+rss_pat=re.compile(r'anon-rss:(\d+)\s*kB', re.I)
+maxmb=defaultdict(int); count=defaultdict(int)
+for ln in lines:
+    if 'killed process' in ln.lower():
+        m=pat.search(ln)
+        if m:
+            name=m.group(2); count[name]+=1
+            rm=rss_pat.search(ln)
+            if rm:
+                mb=int(rm.group(1))//1024
+                if mb>maxmb[name]: maxmb[name]=mb
+if not count:
+    print("No 'Killed process' lines found (no OOM kills in window).")
+else:
+    rows=sorted(maxmb.items() if maxmb else [(k,0) for k in count], key=lambda kv:kv[1], reverse=True)
+    print("| Process | Kills | Peak anon-rss MB |")
+    print("|---|---:|---:|")
+    for name,mb in rows[:15]:
+        print(f"| {name} | {count[name]} | {mb} |")
+    print()
+    print("Recurring = appeared in multiple OOM kills.")
+hung=sum(1 for ln in lines if 'hung_task' in ln.lower() or 'blocked for more than' in ln.lower())
+soft=sum(1 for ln in lines if 'softlockup' in ln.lower())
+print(f"Hung-task lines: {hung}; softlockup lines: {soft}.")
+PY
+}
+
+# ---------- other diagnostics ----------
+audit_other() {
+  hr "Other diagnostic signals in last $DAYS days"
+  python3 - "$LOGS_FILE" <<'PY'
+import sys, os
+from collections import Counter
+p=sys.argv[1]
+lines=open(p).read().splitlines() if (os.path.exists(p) and os.path.getsize(p)>0) else []
+c=Counter()
+for ln in lines:
+    low=ln.lower()
+    if 'oom' in low: c['oom-related']+=1
+    if 'hung_task' in low or 'blocked for more than' in low: c['hung-task']+=1
+    if 'softlockup' in low: c['softlockup']+=1
+    if 'thermal' in low or 'temperature' in low: c['thermal']+=1
+for k,v in c.items():
+    print(f"- {k}: {v} line(s)")
+if not c:
+    print("- (no categorized lines)")
+PY
+  echo
+  echo "Top CPU consumers right now (for context):"
+  top_cpu_procs | head -5 | sed 's/^/  /'
+}
+
+# ---------- LLM helpers ----------
+llm_available() { curl -s --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; }
+
+llm_prevention() {
+  local summary="$1" culprits="$2"
+  local prompt
+  prompt="You are a Linux system auditor (Pop_OS). Given these OOM-killed processes (peak MB x kills): ${culprits}. Context: ${summary}. Write 4-6 prevention bullets. Each bullet MUST name one specific process and one concrete action (quit when idle, close tabs, stop VM/container, unload model, reduce parallelism, add swap). No generic advice. No hardware upgrade suggestions. No markdown headers, just bullets starting with '- '."
+  local out text
+  out=$(curl -s --max-time 60 http://127.0.0.1:11434/api/generate \
+    -d "$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"prompt":sys.argv[2],"stream":False,"think":False,"options":{"num_predict":300}}))' "$LLM_MODEL" "$prompt")" 2>/dev/null) || return 1
+  text=$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("response",""); t=d.get("thinking",""); print((r if r.strip() else t).strip())' 2>/dev/null) || return 1
+  [[ -z "$text" ]] && return 1
+  printf '%s\n' "$text"
+  return 0
+}
+
+# ---------- recommendations ----------
+recommendations() {
+  hr "Prevention / audit recommendations"
+  echo "**Root cause (typical):** Memory exhaustion -> kernel OOM killer terminates processes; swap thrashing / hung tasks freeze the UI."
+  echo "MemAvailable: $(mem_free_pct)% of ${total_mem_gb} GB. Swap: $(swap_usage)."
+  echo
+  echo "**Top OOM victims (from kernel logs, peak anon-rss MB x kills):**"
+  echo "$CULPRITS" | tr ';' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | sed 's/^/- /' || true
+  echo
+  if [[ "$USE_LLM" == "1" ]] && llm_available; then
+    echo "_(prevention steps generated by local LLM: $LLM_MODEL; falls back to rule-based on failure)_"
+    echo
+    local llm_out
+    if llm_out=$(llm_prevention "$SUMMARY" "$CULPRITS"); then
+      printf '%s\n' "$llm_out"
+      echo
+      echo "**Monitoring:** Run \`resource-audit --watch 10\` during heavy work; re-run \`--debrief\` after any hang."
+      return 0
+    fi
+    echo "_(LLM call failed; using rule-based recommendations)_"
+    echo
+  fi
+  cat <<'EOF'
+**Actions (rule-based):**
+- Close the single biggest memory consumer first during a hang (not systemd/PID 1).
+- Don't run VM + LLM + diffusion + many browser tabs simultaneously.
+- Stop unused containers (docker/podman) and VMs; close unused browser tabs or use a tab suspender.
+- Unload idle Ollama models; avoid running multiple large models at once.
+- Quit heavy apps (Etcher, DiffusionBee, IDEs) when not in use.
+- Periodic reboot to clear leaks (WebKit, browser, compositor).
+- Keep workload under ~24 GB (of 32 GB) by closing idle apps/VMs/tabs; zram swap helps but thrashes.
+- Exclude project/build dirs from tracker indexing to stop indexing spikes.
+
+**Monitoring:** `resource-audit --watch 10` during heavy work (warns on low RAM / high load).
+Re-run `resource-audit --debrief` after any hang before logs rotate.
+If totally frozen: REISUB (Alt+SysRq) or hold power (last resort).
+EOF
+}
+
+# ---------- watch mode ----------
+watch_loop() {
+  echo "[$SCRIPT_NAME] watching every ${WATCH_INTERVAL}s (Ctrl-C to stop). Thresholds: MemAvailable <10%, 1-min load > ${ncpu}x2."
+  while true; do
+    free_pct=$(mem_free_pct)
+    load1=$(awk '{print $1}' /proc/loadavg)
+    warn=""
+    awk -v p="$free_pct" 'BEGIN{ if (p+0 < 10) exit 0; exit 1 }' && warn="${warn} LOW-AVAILABLE-RAM(${free_pct}%) "
+    awk -v l="$load1" -v c="$ncpu" 'BEGIN{ if (l+0 > c*2) exit 0; exit 1 }' && warn="${warn} HIGH-LOAD(${load1}) "
+    top3=$(top_cpu_procs | awk 'NR<=3' | tr '\n' ' | ')
+    ts=$(date +%H:%M:%S)
+    if [[ -n "$warn" ]]; then
+      echo "[$ts] WARN: $warn | avail=${free_pct}% load=${load1} | top: $top3"
+    else
+      echo "[$ts] ok avail=${free_pct}% load=${load1}"
+    fi
+    sleep "$WATCH_INTERVAL"
+  done
+}
+
+# ---------- main ----------
+if [[ $WATCH_MODE -eq 1 ]]; then
+  watch_loop
+  exit 0
+fi
+
+{
+  echo "# $SCRIPT_NAME report"
+  echo
+  echo "Generated: $(date)"
+  echo "Machine: $(hostname) (Pop_OS)"
+  if [[ $DEBRIEF_ONLY -eq 0 ]]; then snapshot; fi
+  audit_oom
+  audit_culprits
+  audit_other
+  CULPRITS=$(python3 - "$LOGS_FILE" 2>/dev/null <<'PY'
+import sys,re
+from collections import defaultdict
+p=sys.argv[1]
+lines=open(p).read().splitlines() if p else []
+pat=re.compile(r'Killed process\s+\d+\s+\(([^)]+)\)')
+rss_pat=re.compile(r'anon-rss:(\d+)\s*kB', re.I)
+maxmb=defaultdict(int); cnt=defaultdict(int)
+for ln in lines:
+    if 'killed process' in ln.lower():
+        m=pat.search(ln)
+        if m:
+            n=m.group(1); cnt[n]+=1
+            rm=rss_pat.search(ln)
+            if rm:
+                mb=int(rm.group(1))//1024
+                if mb>maxmb[n]: maxmb[n]=mb
+for n,mb in sorted(maxmb.items(), key=lambda kv:kv[1], reverse=True)[:6]:
+    print(f"{n}({mb}MBx{cnt[n]})", end="; ")
+PY
+)
+  SUMMARY="Host $(hostname); RAM ${total_mem_gb}GB; avail $(mem_free_pct)%; load $(load_avg); swap $(swap_usage); top mem: $(top_mem_procs | awk 'NR<=3' | tr '\n' '; '); OOM victims: ${CULPRITS}; kernel OOM lines: $(wc -l < "$LOGS_FILE" | tr -d ' ')"
+  recommendations
+} > "$REPORT"
+
+cat "$REPORT"
+echo
+echo "[$SCRIPT_NAME] report written to: $REPORT"
+
+ls -1t "$REPORT_DIR"/audit-*.md 2>/dev/null | tail -n +11 | while read -r old; do rm -f "$old"; done || true
+
+if [[ ! -s "$REPORT" ]]; then
+  echo "[$SCRIPT_NAME] ERROR: report is empty" >&2
+  exit 1
+fi
