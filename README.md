@@ -20,6 +20,7 @@ Never kills or restarts anything.
 
 - Snapshots current CPU, memory, swap, disk, thermal, top processes.
 - Reconstructs recent unresponsiveness events from the Linux kernel (OOM killer, hung tasks, softlockups).
+- Traces kernel panics, sudden failures, and frozen UIs across reboots (prior boots, pstore, /var/crash, D-state processes, iowait, segfaults).
 - Lists recurring OOM victims with peak anon-rss MB and kill counts.
 - Emits prevention guidance (rule-based by default; `--llm` adds per-process actions).
 
@@ -28,6 +29,7 @@ Never kills or restarts anything.
 - Pop_OS / Ubuntu (target: pop-os)
 - Bash, Python 3 (standard library only)
 - Optional: lm-sensors (for thermal), Ollama running locally with `llama3.2:3b` (or set `RESOURCE_AUDIT_MODEL`)
+- Optional: run as root (or with sudo) to read `/sys/fs/pstore` crash artifacts; otherwise that section reports "not readable".
 
 ## Output
 
